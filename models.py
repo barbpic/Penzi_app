@@ -19,10 +19,11 @@ class Database:
     def connect(self):
         try:
             self.connection = mysql.connector.connect(
-                host=os.getenv('MYSQL_HOST', 'localhost'),
+                host=os.getenv('MYSQL_HOST', '127.0.0.1'),
                 user=os.getenv('MYSQL_USER', 'root'),
                 password=os.getenv('MYSQL_PASSWORD', '1234567'),
-                database=os.getenv('MYSQL_DB', 'penzi_db')
+                database=os.getenv('MYSQL_DB', 'penzi_db'),
+                port=int(os.getenv('MYSQL_PORT', 3307))
             )
             logger.info("Connected to MySQL database")
         except Error as e:
@@ -34,11 +35,9 @@ class Database:
         try:
             cursor = self.connection.cursor(dictionary=True)
             cursor.execute(query, params or ())
-            
             if commit:
                 self.connection.commit()
-                return True
-            
+                return cursor.rowcount  # Return number of rows affected for updates
             if fetch_one:
                 return cursor.fetchone()
             return cursor.fetchall()
@@ -89,6 +88,10 @@ class UserModel:
         query = "SELECT * FROM users WHERE phone = %s"
         return self.db.execute_query(query, (phone,), fetch_one=True)
 
+    def get_user_by_id(self, user_id):
+        query = "SELECT * FROM users WHERE id = %s"
+        return self.db.execute_query(query, (user_id,), fetch_one=True)
+
     def find_matches(self, user_id, min_age, max_age, town, gender_preference, limit=32):
         query = """
         SELECT id, name, age, phone 
@@ -113,7 +116,10 @@ class MatchModel:
         VALUES (%s, %s, %s, %s)
         """
         params = (user_id, min_age, max_age, town)
-        return self.db.execute_query(query, params, commit=True)
+        cursor = self.db.connection.cursor()
+        cursor.execute(query, params)
+        self.db.connection.commit()
+        return cursor.lastrowid
 
     def get_last_match_request(self, user_id):
         query = """
@@ -141,13 +147,15 @@ class MatchModel:
         return self.db.execute_query(query, (request_id, limit))
 
     def mark_matches_as_sent(self, request_id, matches):
-        query = """
+        match_ids = [str(match['id']) for match in matches]
+        in_clause = ','.join(['%s'] * len(match_ids))
+        query = f"""
         UPDATE potential_matches 
         SET sent = 1 
-        WHERE request_id = %s AND user_id IN (%s)
+        WHERE request_id = %s AND user_id IN ({in_clause})
         """
-        match_ids = ",".join([str(match['id']) for match in matches])
-        return self.db.execute_query(query, (request_id, match_ids), commit=True)
+        params = [request_id] + match_ids
+        return self.db.execute_query(query, params, commit=True)
 
     def get_remaining_matches_count(self, request_id):
         query = """
@@ -163,6 +171,9 @@ class InterestModel:
         self.db = Database()
 
     def create_interest(self, requester_id, target_id):
+        if requester_id == target_id:
+            logger.warning(f"Attempted to create self-interest for user_id={requester_id}. Ignored.")
+            return False  # Prevent self-interest
         query = """
         INSERT INTO interests (requester_id, target_id) 
         VALUES (%s, %s)
@@ -171,18 +182,115 @@ class InterestModel:
 
     def get_pending_interest(self, target_id):
         query = """
-        SELECT requester_id 
+        SELECT *
         FROM interests 
         WHERE target_id = %s AND status = 'pending' 
         ORDER BY created_at DESC 
         LIMIT 1
         """
         return self.db.execute_query(query, (target_id,), fetch_one=True)
+    
 
-    def update_interest_status(self, requester_id, target_id, status='accepted'):
+    def update_interest_status(self, requester_id, target_id, status):
+        status = status.lower()
+        logger.info(f"Updating interest: requester_id={requester_id}, target_id={target_id}, status={status}")
+        # Log the current interests for debugging
+        debug_query = "SELECT *, LENGTH(status) as status_len FROM interests WHERE requester_id = %s AND target_id = %s"
+        debug_rows = self.db.execute_query(debug_query, (requester_id, target_id))
+        logger.info(f"Current interests for requester_id={requester_id}, target_id={target_id}: {debug_rows}")
         query = """
         UPDATE interests 
         SET status = %s 
-        WHERE requester_id = %s AND target_id = %s AND status = 'pending'
+        WHERE requester_id = %s AND target_id = %s AND TRIM(status) = 'pending'
         """
-        return self.db.execute_query(query, (status, requester_id, target_id), commit=True)
+        result = self.db.execute_query(query, (status, requester_id, target_id), commit=True)
+        logger.info(f"Rows updated: {result}")
+        # Log after update
+        debug_rows_after = self.db.execute_query(debug_query, (requester_id, target_id))
+        logger.info(f"After update, interests for requester_id={requester_id}, target_id={target_id}: {debug_rows_after}")
+        return result > 0
+
+
+class SessionModel:
+    def __init__(self):
+        self.db = Database()
+
+    def create_session(self, phone_number, message, response):
+        query = """
+        INSERT INTO sessions (phone_number, message, response)
+        VALUES (%s, %s, %s)
+        """
+        params = (phone_number, message, response)
+        return self.db.execute_query(query, params, commit=True)
+
+    def get_sessions_by_phone(self, phone_number):
+        query = """
+        SELECT * FROM sessions
+        WHERE phone_number = %s
+        ORDER BY created_at DESC
+        """
+        return self.db.execute_query(query, (phone_number,))
+
+    def get_latest_session(self, phone_number):
+        query = """
+        SELECT * FROM sessions
+        WHERE phone_number = %s
+        ORDER BY created_at DESC
+        LIMIT 1
+        """
+        return self.db.execute_query(query, (phone_number,), fetch_one=True)
+
+    def start_or_resume_session(self, phone_number, message, response):
+        latest_session = self.get_latest_session(phone_number)
+
+        if latest_session:
+            return latest_session  # resume existing session
+        else:
+            self.create_session(phone_number, message, response)  # create new session
+            return self.get_latest_session(phone_number)
+
+
+class NotificationModel:
+    def __init__(self):
+        self.db = Database()
+
+    def create_notification(self, phone, message):
+        query = """
+        INSERT INTO notifications (phone, message)
+        VALUES (%s, %s)
+        """
+        return self.db.execute_query(query, (phone, message), commit=True)
+
+    def get_notifications(self, phone, only_unread=False):
+        query = """
+        SELECT id, message, seen, created_at
+        FROM notifications
+        WHERE phone = %s
+        ORDER BY created_at DESC
+        """
+        if only_unread:
+            query = query.replace("WHERE", "WHERE seen = 0 AND")
+        return self.db.execute_query(query, (phone,))
+
+    def mark_all_as_seen(self, phone):
+        query = """
+        UPDATE notifications
+        SET seen = TRUE
+        WHERE phone = %s
+        """
+        return self.db.execute_query(query, (phone,), commit=True)
+
+    def get_notifications_by_phone(self, phone):
+        # Returns all notifications for a given phone, as list of dicts
+        rows = self.get_notifications(phone)
+        # Convert DB rows to dicts (assuming self.db.execute_query returns list of tuples)
+        result = []
+        for row in rows:
+            # id, message, seen, created_at
+            result.append({
+                'id': row[0],
+                'message': row[1],
+                'seen': bool(row[2]),
+                'created_at': row[3].isoformat() if hasattr(row[3], 'isoformat') else str(row[3])
+            })
+        return result
