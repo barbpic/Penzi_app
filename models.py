@@ -19,7 +19,7 @@ class Database:
     def connect(self):
         try:
             self.connection = mysql.connector.connect(
-                host=os.getenv('MYSQL_HOST', '127.0.0.1'),
+                host=os.getenv('MYSQL_HOST', '172.31.12.169'),
                 user=os.getenv('MYSQL_USER', 'root'),
                 password=os.getenv('MYSQL_PASSWORD', '1234567'),
                 database=os.getenv('MYSQL_DB', 'penzi_db'),
